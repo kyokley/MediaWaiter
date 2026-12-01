@@ -32,26 +32,11 @@ class ViewerSession:
         self.callback = callback
 
     def request(self, method, url, **kwargs):
+        assert not url.endswith("/api/migrations/run/")
         self.calls.append((method, url, kwargs))
         value = next(self.responses)
         if isinstance(value, Exception):
             raise value
-        if (
-            url.endswith("/api/migrations/run/")
-            and method == "POST"
-            and value.payload == {"locked": True}
-        ):
-            value.payload = {
-                "acquired": True,
-                "run_id": kwargs["json"]["run_id"],
-                "owner_id": 7,
-            }
-        if (
-            url.endswith("/api/migrations/run/")
-            and method == "DELETE"
-            and value.payload == {}
-        ):
-            value.payload = {"released": True}
         if self.callback:
             self.callback(method, url, kwargs)
         return value
@@ -93,10 +78,6 @@ def setup_config(tmp_path, monkeypatch):
     return base
 
 
-def lock_response():
-    return Response({"locked": True})
-
-
 def remaining_response(count=12):
     return Response({"version": 1, "remaining_mediafiles": count})
 
@@ -125,14 +106,34 @@ def published_response(mediafile=8, target=9):
 def success_session(candidate_item, mediafile=8, target=9):
     return ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(candidate_item),
             prepared_response(target),
             published_response(mediafile, target),
-            Response({}),
         ]
     )
+
+
+def test_migration_does_not_acquire_or_release_a_lock(tmp_path, monkeypatch):
+    base = setup_config(tmp_path, monkeypatch)
+    show = base / "Show"
+    show.mkdir()
+    video = show / "Episode.mp4"
+    video.write_bytes(b"video")
+    api = ViewerSession(
+        [
+            remaining_response(),
+            candidates_response(candidate(path="Show", filename="Episode.mp4")),
+            prepared_response(),
+            published_response(),
+        ]
+    )
+
+    assert (
+        cli.run(1, config=cli.Config.from_env(), session=api, b2_client=FakeB2()) == 0
+    )
+    assert not video.exists()
+    assert all(not url.endswith("/run/") for _, url, _ in api.calls)
 
 
 def test_help_without_environment_and_old_options_are_rejected(capsys, monkeypatch):
@@ -269,12 +270,10 @@ def test_success_processes_video_and_all_subtitles_without_disk_state(
 
     session = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(candidate()),
             prepared_response(),
             published_response(),
-            Response({}),
         ],
         callback=assert_all_uploads_before_publish,
     )
@@ -293,7 +292,6 @@ def test_success_processes_video_and_all_subtitles_without_disk_state(
     assert not (directory / "Episode.commentary.2.VTT").exists()
     assert not (directory / "Episode.empty.vtt").exists()
     assert (directory / "Episode2.vtt").read_bytes() == b"unrelated"
-    assert [call[0] for call in session.calls][-1] == "DELETE"
     assert set(tmp_path.iterdir()) == before
     assert not list(tmp_path.glob(".migration-to-b2*"))
 
@@ -311,11 +309,9 @@ def test_progress_logs_escaped_basename_and_partial_summary(
     item["snapshot"] = "private-snapshot-token"
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(item),
             prepared_response(),
-            Response({}),
         ]
     )
     b2 = FakeB2(
@@ -332,7 +328,6 @@ def test_progress_logs_escaped_basename_and_partial_summary(
     assert "Publication confirmed" not in log
     assert "Video 1/1 complete" not in log
     assert "Migration summary: 0/1 videos complete" in log
-    assert api.calls[-1][0] == "DELETE"
 
 
 def test_preflight_stdout_remains_exact_json_and_progress_stays_off_stderr(
@@ -388,13 +383,11 @@ def test_real_b2_retry_exhaustion_retains_source_and_stops_before_publish(
     next_candidate = candidate(2, path="Show", filename="Next.mp4")
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(
                 candidate(path="Show", filename="Episode.mp4"), next_candidate
             ),
             prepared_response(),
-            Response({}),
         ]
     )
     delays = []
@@ -417,17 +410,15 @@ def test_real_b2_retry_exhaustion_retains_source_and_stops_before_publish(
     assert len(attempts) == 6
     assert delays == [30, 30, 30, 30, 30]
     assert [call[0] for call in api.calls] == [
-        "POST",
         "GET",
         "GET",
         "POST",
-        "DELETE",
     ]
     assert video.read_bytes() == b"video"
     assert subtitle.read_bytes() == b"WEBVTT captions"
     assert next_video.read_bytes() == b"next video"
     assert "publish-file" not in " ".join(call[1] for call in api.calls)
-    assert not any("prepare-file" in call[1] for call in api.calls[4:])
+    assert not any("prepare-file" in call[1] for call in api.calls[3:])
     assert "retry 1/5" in log and "retry 5/5" in log
     assert log.count("uploading 0/5 bytes") == 6
     assert "B2 upload verified" not in log
@@ -460,7 +451,6 @@ def test_current_migration_http_contract(tmp_path, monkeypatch, capsys):
         "Verifying published sources",
         "Removing published video",
         "Video 1/1 complete",
-        "Migration run lock release confirmed",
         "Migration summary: 1/1 videos complete",
     ]
     assert [progress.index(stage) for stage in stages] == sorted(
@@ -471,14 +461,12 @@ def test_current_migration_http_contract(tmp_path, monkeypatch, capsys):
         (method, url.removeprefix("https://viewer.example/mediaviewer/"))
         for method, url, _ in api.calls
     ] == [
-        ("POST", "api/migrations/run/"),
         ("GET", "api/migrations/remaining-files/"),
         ("GET", "api/migrations/file-candidates/"),
         ("POST", "api/migrations/1/prepare-file/"),
         ("POST", "api/migrations/1/publish-file/"),
-        ("DELETE", "api/migrations/run/"),
     ]
-    prepare = api.calls[3][2]["json"]
+    prepare = api.calls[2][2]["json"]
     assert prepare["file"] == {
         "pk": 7,
         "filename": "Episode.mp4",
@@ -489,11 +477,10 @@ def test_current_migration_http_contract(tmp_path, monkeypatch, capsys):
     }
     assert prepare["snapshot"] == "snapshot-1"
     assert set(prepare) == {"run_id", "snapshot", "file"}
-    assert api.calls[4][2]["json"] == {
+    assert api.calls[3][2]["json"] == {
         "run_id": prepare["run_id"],
         "prepared": "token",
     }
-    assert api.calls[5][2]["json"] == {"run_id": prepare["run_id"]}
 
 
 @pytest.mark.parametrize("count", [0, 23])
@@ -503,10 +490,8 @@ def test_remaining_count_is_logged_before_inventory(
     setup_config(tmp_path, monkeypatch)
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(count),
             candidates_response(),
-            Response({}),
         ]
     )
 
@@ -521,10 +506,8 @@ def test_remaining_count_is_logged_before_inventory(
         call[1].removeprefix("https://viewer.example/mediaviewer/")
         for call in api.calls
     ] == [
-        "api/migrations/run/",
         "api/migrations/remaining-files/",
         "api/migrations/file-candidates/",
-        "api/migrations/run/",
     ]
 
 
@@ -539,7 +522,7 @@ def test_remaining_count_is_logged_before_inventory(
         {"version": 2, "remaining_mediafiles": 3},
     ],
 )
-def test_malformed_remaining_count_stops_before_inventory_and_releases_lock(
+def test_malformed_remaining_count_stops_before_inventory(
     tmp_path, monkeypatch, capsys, payload
 ):
     base = setup_config(tmp_path, monkeypatch)
@@ -547,7 +530,7 @@ def test_malformed_remaining_count_stops_before_inventory_and_releases_lock(
     show.mkdir()
     video = show / "Episode.mp4"
     video.write_bytes(b"video")
-    api = ViewerSession([lock_response(), Response(payload), Response({})])
+    api = ViewerSession([Response(payload)])
     b2 = FakeB2()
 
     assert cli.run(1, config=cli.Config.from_env(), session=api, b2_client=b2) != 0
@@ -557,16 +540,13 @@ def test_malformed_remaining_count_stops_before_inventory_and_releases_lock(
         call[1].removeprefix("https://viewer.example/mediaviewer/")
         for call in api.calls
     ] == [
-        "api/migrations/run/",
         "api/migrations/remaining-files/",
-        "api/migrations/run/",
     ]
-    assert api.calls[-1][0] == "DELETE"
     assert b2.calls == []
     assert video.read_bytes() == b"video"
 
 
-def test_remaining_count_http_failure_stops_before_inventory_and_releases_lock(
+def test_remaining_count_http_failure_stops_before_inventory(
     tmp_path, monkeypatch, capsys
 ):
     base = setup_config(tmp_path, monkeypatch)
@@ -576,9 +556,7 @@ def test_remaining_count_http_failure_stops_before_inventory_and_releases_lock(
     video.write_bytes(b"video")
     api = ViewerSession(
         [
-            lock_response(),
             Response({"private": "body"}, status=503),
-            Response({}),
         ]
     )
     b2 = FakeB2()
@@ -592,17 +570,14 @@ def test_remaining_count_http_failure_stops_before_inventory_and_releases_lock(
         call[1].removeprefix("https://viewer.example/mediaviewer/")
         for call in api.calls
     ] == [
-        "api/migrations/run/",
         "api/migrations/remaining-files/",
-        "api/migrations/run/",
     ]
-    assert api.calls[-1][0] == "DELETE"
     assert b2.calls == []
     assert video.read_bytes() == b"video"
 
 
 @pytest.mark.parametrize("items", [[], [candidate()]])
-def test_candidate_pages_without_next_cursor_fail_closed_and_release_lock(
+def test_candidate_pages_without_next_cursor_fail_closed(
     tmp_path, monkeypatch, capsys, items
 ):
     base = setup_config(tmp_path, monkeypatch)
@@ -611,9 +586,7 @@ def test_candidate_pages_without_next_cursor_fail_closed_and_release_lock(
     video = show / "Episode.mp4"
     video.write_bytes(b"video bytes")
     legacy_page = {"version": 1, "candidates": items}
-    api = ViewerSession(
-        [lock_response(), remaining_response(), Response(legacy_page), Response({})]
-    )
+    api = ViewerSession([remaining_response(), Response(legacy_page)])
     b2 = FakeB2()
 
     assert cli.run(1, config=cli.Config.from_env(), session=api, b2_client=b2) != 0
@@ -622,8 +595,7 @@ def test_candidate_pages_without_next_cursor_fail_closed_and_release_lock(
     assert "Malformed candidate cursor" in error
     assert "next_cursor" in error
     assert "KeyError" not in error
-    assert [call[0] for call in api.calls] == ["POST", "GET", "GET", "DELETE"]
-    assert api.calls[-1][2]["json"] == {"run_id": api.calls[0][2]["json"]["run_id"]}
+    assert [call[0] for call in api.calls] == ["GET", "GET"]
     assert b2.calls == []
     assert video.read_bytes() == b"video bytes"
     assert not any(
@@ -649,11 +621,11 @@ def test_each_invocation_uses_fresh_run_and_current_inventory(tmp_path, monkeypa
         cli.run(1, config=cli.Config.from_env(), session=second_api, b2_client=FakeB2())
         == 0
     )
-    first_id = first_api.calls[0][2]["json"]["run_id"]
-    second_id = second_api.calls[0][2]["json"]["run_id"]
+    first_id = first_api.calls[2][2]["json"]["run_id"]
+    second_id = second_api.calls[2][2]["json"]["run_id"]
     assert first_id != second_id
-    assert first_api.calls[2][2]["params"]["limit"] == 100
-    assert second_api.calls[2][2]["params"]["limit"] == 100
+    assert first_api.calls[1][2]["params"]["limit"] == 100
+    assert second_api.calls[1][2]["params"]["limit"] == 100
 
 
 def test_movie_publish_keeps_existing_mediafile_pk(tmp_path, monkeypatch):
@@ -981,10 +953,8 @@ def test_matching_subtitle_symlink_is_rejected_without_upload_or_delete(
     link.symlink_to(target)
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(candidate(path="Show", filename="Episode.mp4")),
-            Response({}),
         ]
     )
     b2 = FakeB2()
@@ -992,7 +962,6 @@ def test_matching_subtitle_symlink_is_rejected_without_upload_or_delete(
     assert b2.calls == []
     assert video.read_bytes() == b"video"
     assert link.is_symlink() and target.read_bytes() == b"shared captions"
-    assert api.calls[-1][0] == "DELETE"
 
 
 def test_missing_candidates_skip_and_movie_blank_filename_rules(tmp_path):
@@ -1037,23 +1006,21 @@ def test_traversal_symlink_and_bad_filename_are_rejected(tmp_path):
         cli.resolve_candidate(candidate(path="Show", filename="bad\\name.mp4"), [root])
 
 
-def test_failure_after_lock_attempts_release_and_never_publishes(tmp_path, monkeypatch):
+def test_inventory_failure_never_publishes(tmp_path, monkeypatch):
     setup_config(tmp_path, monkeypatch)
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             requests.ConnectionError("private"),
-            Response({}),
         ]
     )
     b2 = FakeB2()
     assert cli.run(1, config=cli.Config.from_env(), session=api, b2_client=b2) != 0
-    assert [call[0] for call in api.calls][-1] == "DELETE"
+    assert [call[0] for call in api.calls] == ["GET", "GET"]
     assert not any("publish-file" in call[1] for call in api.calls)
 
 
-def test_inventory_404_reports_request_and_releases_lock_without_side_effects(
+def test_inventory_404_reports_request_without_side_effects(
     tmp_path, monkeypatch, capsys
 ):
     base = setup_config(tmp_path, monkeypatch)
@@ -1063,10 +1030,8 @@ def test_inventory_404_reports_request_and_releases_lock_without_side_effects(
     video.write_bytes(b"video")
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             Response({"message": "private response"}, status=404),
-            Response({}),
         ]
     )
     b2 = FakeB2()
@@ -1078,7 +1043,7 @@ def test_inventory_404_reports_request_and_releases_lock_without_side_effects(
     assert "/mediaviewer/api/migrations/file-candidates/" in error
     assert "HTTP 404" in error
     assert "private response" not in error
-    assert [call[0] for call in api.calls] == ["POST", "GET", "GET", "DELETE"]
+    assert [call[0] for call in api.calls] == ["GET", "GET"]
     assert b2.calls == []
     assert not any("publish-file" in call[1] for call in api.calls)
     assert video.read_bytes() == b"video"
@@ -1110,9 +1075,7 @@ def test_local_video_inventory_reports_safe_resolution_diagnostic(
     assert private_path not in message
 
 
-def test_inventory_resolution_failure_reports_context_and_releases_lock(
-    tmp_path, monkeypatch, capsys
-):
+def test_inventory_resolution_failure_reports_context(tmp_path, monkeypatch, capsys):
     base = setup_config(tmp_path, monkeypatch)
     show = base / "Show"
     show.mkdir()
@@ -1131,10 +1094,8 @@ def test_inventory_resolution_failure_reports_context_and_releases_lock(
     monkeypatch.setattr(Path, "resolve", fail_bad_entry)
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(candidate(path="Show", filename="Episode.mp4")),
-            Response({}),
         ]
     )
     b2 = FakeB2()
@@ -1144,13 +1105,12 @@ def test_inventory_resolution_failure_reports_context_and_releases_lock(
     error = capsys.readouterr().err
     assert "Selected 0 of requested 1 videos" not in error
     assert "0/? videos complete; selection incomplete" in error
-    assert "Migration run lock release confirmed" in error
     assert "MediaPath 1" in error
     assert "bad\\nname.mp4" in error
     assert "PermissionError" in error
     assert "private error path" not in error
     assert "/secret/credentials" not in error
-    assert [call[0] for call in api.calls] == ["POST", "GET", "GET", "DELETE"]
+    assert [call[0] for call in api.calls] == ["GET", "GET"]
     assert not any("prepare-file" in call[1] for call in api.calls)
     assert not any("publish-file" in call[1] for call in api.calls)
     assert b2.calls == []
@@ -1186,10 +1146,8 @@ def test_ambiguous_candidates_report_resolved_path_and_both_ids_without_side_eff
         candidate_rows.append(item)
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(*candidate_rows),
-            Response({}),
         ]
     )
     b2 = FakeB2()
@@ -1205,89 +1163,34 @@ def test_ambiguous_candidates_report_resolved_path_and_both_ids_without_side_eff
     assert f"MediaPath {source_ids[1]}" in error
     assert f"MediaFile {mediafile_ids[1]!r}" in error
     assert "private-snapshot" not in error
-    assert [call[0] for call in api.calls] == ["POST", "GET", "GET", "DELETE"]
-    run_id = api.calls[0][2]["json"]["run_id"]
-    assert api.calls[-1][2]["json"] == {"run_id": run_id}
+    assert [call[0] for call in api.calls] == ["GET", "GET"]
     assert not any("prepare-file" in call[1] for call in api.calls)
     assert not any("publish-file" in call[1] for call in api.calls)
     assert b2.calls == []
     assert video.read_bytes() == b"preserved source"
 
 
-def test_prepare_failure_releases_lock(tmp_path, monkeypatch):
+def test_prepare_failure_never_publishes(tmp_path, monkeypatch):
     base = setup_config(tmp_path, monkeypatch)
     show = base / "Show"
     show.mkdir()
     (show / "Ep.mp4").write_bytes(b"video")
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(candidate(path="Show", filename="Ep.mp4")),
             Response({"bad": True}),
-            Response({}),
         ]
     )
     assert (
         cli.run(1, config=cli.Config.from_env(), session=api, b2_client=FakeB2()) != 0
     )
-    assert [call[0] for call in api.calls][-1] == "DELETE"
+    assert [call[0] for call in api.calls] == ["GET", "GET", "POST"]
     assert not any("publish-file" in call[1] for call in api.calls)
 
 
-def test_rejected_lock_is_never_released(tmp_path, monkeypatch):
-    setup_config(tmp_path, monkeypatch)
-    api = ViewerSession(
-        [Response({"acquired": False, "run_id": "other", "owner_id": 7})]
-    )
-    assert (
-        cli.run(1, config=cli.Config.from_env(), session=api, b2_client=FakeB2()) != 0
-    )
-    assert [call[0] for call in api.calls] == ["POST"]
-
-
-def test_explicit_conflict_does_not_release_another_run(tmp_path, monkeypatch):
-    setup_config(tmp_path, monkeypatch)
-    api = ViewerSession([Response({"message": "busy"}, status=409)])
-    assert (
-        cli.run(1, config=cli.Config.from_env(), session=api, b2_client=FakeB2()) != 0
-    )
-    assert [call[0] for call in api.calls] == ["POST"]
-
-
-def test_uncertain_acquire_attempts_same_run_cleanup(tmp_path, monkeypatch, capsys):
-    setup_config(tmp_path, monkeypatch)
-    api = ViewerSession([requests.ConnectionError("private"), Response({})])
-    assert (
-        cli.run(1, config=cli.Config.from_env(), session=api, b2_client=FakeB2()) != 0
-    )
-    assert [call[0] for call in api.calls] == ["POST", "DELETE"]
-    assert "inspect MediaViewer /run ownership" not in capsys.readouterr().err
-
-
-def test_lock_cleanup_failure_is_reported_and_nonzero(tmp_path, monkeypatch, capsys):
-    base = setup_config(tmp_path, monkeypatch)
-    (base / "Show").mkdir()
-    api = ViewerSession(
-        [
-            lock_response(),
-            remaining_response(),
-            candidates_response(),
-            Response({"released": False}),
-        ]
-    )
-    assert (
-        cli.run(1, config=cli.Config.from_env(), session=api, b2_client=FakeB2()) != 0
-    )
-    err = capsys.readouterr().err
-    assert "lock may remain" in err
-    assert "/run" in err
-
-
 @pytest.mark.parametrize("change", ["video", "sidecar"])
-def test_source_mutation_prevents_publish_and_releases_lock(
-    tmp_path, monkeypatch, change
-):
+def test_source_mutation_prevents_publish(tmp_path, monkeypatch, change):
     base = setup_config(tmp_path, monkeypatch)
     directory = base / "Show"
     directory.mkdir()
@@ -1304,11 +1207,9 @@ def test_source_mutation_prevents_publish_and_releases_lock(
 
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(candidate(path="Show", filename="Ep.mp4")),
             prepared_response(),
-            Response({}),
         ]
     )
     assert (
@@ -1316,10 +1217,10 @@ def test_source_mutation_prevents_publish_and_releases_lock(
         != 0
     )
     assert not any("publish-file" in call[1] for call in api.calls)
-    assert api.calls[-1][0] == "DELETE"
+    assert [call[0] for call in api.calls] == ["GET", "GET", "POST"]
 
 
-def test_keyboard_interrupt_after_acquire_releases_lock(tmp_path, monkeypatch):
+def test_keyboard_interrupt_retains_source_without_publishing(tmp_path, monkeypatch):
     base = setup_config(tmp_path, monkeypatch)
     show = base / "Show"
     show.mkdir()
@@ -1331,28 +1232,26 @@ def test_keyboard_interrupt_after_acquire_releases_lock(tmp_path, monkeypatch):
 
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(candidate(path="Show", filename="Ep.mp4")),
             prepared_response(),
-            Response({}),
         ]
     )
     assert (
         cli.run(1, config=cli.Config.from_env(), session=api, b2_client=InterruptB2())
         != 0
     )
-    assert api.calls[-1][0] == "DELETE"
+    assert [call[0] for call in api.calls] == ["GET", "GET", "POST"]
+    assert (show / "Ep.mp4").read_bytes() == b"video"
 
 
-def test_prepare_rejects_boolean_target_id_and_releases(tmp_path, monkeypatch):
+def test_prepare_rejects_boolean_target_id(tmp_path, monkeypatch):
     base = setup_config(tmp_path, monkeypatch)
     show = base / "Show"
     show.mkdir()
     (show / "Ep.mp4").write_bytes(b"video")
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(candidate(path="Show", filename="Ep.mp4")),
             Response(
@@ -1363,13 +1262,12 @@ def test_prepare_rejects_boolean_target_id_and_releases(tmp_path, monkeypatch):
                     "b2_upload_prefix": "p/",
                 }
             ),
-            Response({}),
         ]
     )
     b2 = FakeB2()
     assert cli.run(1, config=cli.Config.from_env(), session=api, b2_client=b2) != 0
     assert b2.calls == []
-    assert api.calls[-1][0] == "DELETE"
+    assert [call[0] for call in api.calls] == ["GET", "GET", "POST"]
 
 
 def test_three_video_batch_preserves_frozen_sidecar_ownership_and_cap(
@@ -1396,14 +1294,12 @@ def test_three_video_batch_preserves_frozen_sidecar_ownership_and_cap(
     ]
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(*items),
             prepared_response(10),
             published_response(8, 10),
             prepared_response(11),
             published_response(9, 11),
-            Response({}),
         ]
     )
     second_video_upload_started = []
@@ -1441,7 +1337,6 @@ def test_previous_files_stay_deleted_when_later_video_fails(
     second_video.write_bytes(b"second video")
     second_subtitle.write_bytes(b"SECOND WEBVTT")
     api_responses = [
-        lock_response(),
         remaining_response(),
         candidates_response(
             candidate(1, path="Show", filename="First.mp4"),
@@ -1453,7 +1348,6 @@ def test_previous_files_stay_deleted_when_later_video_fails(
     ]
     if failure == "publish_lost":
         api_responses.append(requests.ConnectionError("private"))
-    api_responses.append(Response({}))
     api = ViewerSession(api_responses)
     second_video_upload_started = []
 
@@ -1474,7 +1368,6 @@ def test_previous_files_stay_deleted_when_later_video_fails(
         1 if failure == "upload" else 2
     )
     assert len(b2.calls) == (3 if failure == "upload" else 4)
-    assert api.calls[-1][0] == "DELETE"
 
 
 @pytest.mark.parametrize(
@@ -1497,32 +1390,27 @@ def test_unconfirmed_publish_never_deletes_video(tmp_path, monkeypatch, failure)
     subtitle = show / "Ep.en.vtt"
     subtitle.write_bytes(b"WEBVTT")
     api_responses = [
-        lock_response(),
         remaining_response(),
         candidates_response(candidate(path="Show", filename="Ep.mp4")),
     ]
     b2 = FakeB2()
     if failure == "prepare":
-        api_responses.extend([Response({}), Response({})])
+        api_responses.append(Response({}))
     else:
         api_responses.append(prepared_response())
         if failure == "publish_http":
-            api_responses.extend(
-                [Response({"message": "private"}, status=503), Response({})]
-            )
+            api_responses.append(Response({"message": "private"}, status=503))
         elif failure == "publish_lost":
-            api_responses.extend([requests.ConnectionError("private"), Response({})])
+            api_responses.append(requests.ConnectionError("private"))
         elif failure == "publish_malformed":
             api_responses.extend(
                 [
                     Response(
                         {"published": True, "mediafile_pk": 8, "media_path_pk": 999}
                     ),
-                    Response({}),
                 ]
             )
         elif failure == "upload":
-            api_responses.append(Response({}))
             b2 = FakeB2(
                 lambda _: (_ for _ in ()).throw(cli.MigrationError("upload failed"))
             )
@@ -1542,7 +1430,6 @@ def test_unconfirmed_publish_never_deletes_video(tmp_path, monkeypatch, failure)
     assert subtitle.read_bytes() == b"WEBVTT"
     if failure == "subtitle_upload":
         assert (show / "Ep.fr.vtt").read_bytes() == b"WEBVTT fr"
-    assert api.calls[-1][0] == "DELETE"
 
 
 @pytest.mark.parametrize("replacement_type", ["identical", "symlink"])
@@ -1569,12 +1456,10 @@ def test_replaced_video_after_publish_is_not_deleted(
 
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(candidate(path="Show", filename="Ep.mp4")),
             prepared_response(),
             published_response(),
-            Response({}),
         ],
         callback=replace_after_publish,
     )
@@ -1586,7 +1471,6 @@ def test_replaced_video_after_publish_is_not_deleted(
     else:
         assert video.read_bytes() == b"video"
         assert video.stat().st_ino != original_inode
-    assert api.calls[-1][0] == "DELETE"
 
 
 @pytest.mark.parametrize("replacement_type", ["identical", "symlink"])
@@ -1614,12 +1498,10 @@ def test_replaced_subtitle_after_publish_keeps_all_local_sources(
 
     api = ViewerSession(
         [
-            lock_response(),
             remaining_response(),
             candidates_response(candidate(path="Show", filename="Ep.mp4")),
             prepared_response(),
             published_response(),
-            Response({}),
         ],
         callback=replace_after_publish,
     )
@@ -1631,7 +1513,6 @@ def test_replaced_subtitle_after_publish_keeps_all_local_sources(
         assert subtitle.is_symlink() and subtitle.read_bytes() == b"WEBVTT"
     else:
         assert subtitle.read_bytes() == b"WEBVTT"
-    assert api.calls[-1][0] == "DELETE"
 
 
 def test_video_replaced_during_final_hash_is_not_deleted(tmp_path, monkeypatch):
@@ -1676,7 +1557,7 @@ def test_subtitle_replaced_during_final_hash_is_not_deleted(tmp_path, monkeypatc
     assert subtitle.read_bytes() == b"WEBVTT"
 
 
-def test_unlink_failure_is_actionable_and_releases_lock(tmp_path, monkeypatch, capsys):
+def test_unlink_failure_is_actionable(tmp_path, monkeypatch, capsys):
     base = setup_config(tmp_path, monkeypatch)
     show = base / "Show"
     show.mkdir()
@@ -1698,12 +1579,9 @@ def test_unlink_failure_is_actionable_and_releases_lock(tmp_path, monkeypatch, c
     error = capsys.readouterr().err
     assert "published successfully" in error and "local video remains" in error
     assert "private filesystem detail" not in error
-    assert api.calls[-1][0] == "DELETE"
 
 
-def test_subtitle_unlink_failure_keeps_video_and_releases_lock(
-    tmp_path, monkeypatch, capsys
-):
+def test_subtitle_unlink_failure_keeps_video(tmp_path, monkeypatch, capsys):
     base = setup_config(tmp_path, monkeypatch)
     show = base / "Show"
     show.mkdir()
@@ -1727,4 +1605,3 @@ def test_subtitle_unlink_failure_keeps_video_and_releases_lock(
     error = capsys.readouterr().err
     assert "local subtitle remains" in error
     assert "private filesystem detail" not in error
-    assert api.calls[-1][0] == "DELETE"

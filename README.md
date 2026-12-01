@@ -23,8 +23,10 @@ Verify `python manage.py show_urls` in the deployed MediaViewer runtime lists
 `remaining-files/`, `file-candidates/`, `{source_pk}/prepare-file/`, and
 `{source_pk}/publish-file/`
 under `/mediaviewer/api/migrations/`. The backend requires migration
-`0075_mediapath_migration_source`. The older `candidates/` and `publish/` actions
-use a different protocol; changing the client URLs to those actions is unsafe.
+`0075_mediapath_migration_source`. Deploy a backend whose file-level actions do
+not require migration lock ownership before deploying this client.
+The older `candidates/` and `publish/` actions use a different protocol; changing
+the client URLs to those actions is unsafe.
 
 Set these environment variables in MediaWaiter's runtime:
 
@@ -54,8 +56,8 @@ python migrate_to_b2.py --preflight > preflight.json
 ```
 
 Do not supply a video count with `--preflight`. It scans the full candidate
-inventory using MediaViewer GET requests, without acquiring a migration lock,
-initializing B2, uploading, publishing, hashing file contents, or deleting files.
+inventory using MediaViewer GET requests, without initializing B2, uploading,
+publishing, hashing file contents, or deleting files.
 Only the media-path configuration and MediaViewer credentials above are needed;
 B2 credentials are not required.
 
@@ -92,9 +94,9 @@ Preflight reports other ambiguous arrangements; normal migration stops on them.
 ### Run the migration
 
 Pause MediaConverter, scrubbing jobs, and other writers that change the affected
-MediaViewer records or local files. The migration lock coordinates migration
-clients only; it does **not** pause ordinary writers. Keep them paused during
-failure investigation too.
+MediaViewer records or local files. Migration does not acquire or check a global
+migration lock. Run only one migration client at a time, and keep ordinary writers
+paused during failure investigation too.
 
 From the MediaWaiter checkout, migrate at most ten videos:
 
@@ -109,14 +111,14 @@ updates include bytes, percentage, elapsed time, and average throughput;
 intermediate byte updates are throttled to avoid flooding logs. Verified existing
 B2 objects are identified separately from newly uploaded files.
 
-At startup, after acquiring migration ownership and before fetching inventory,
+At startup, before fetching inventory,
 the script calls `GET /api/migrations/remaining-files/` and reports the remaining
 unmigrated MediaFile record count. The staff-only endpoint returns
 `{"version": 1, "remaining_mediafiles": 123}`. It counts records with no `b2_uuid`,
 including hidden files and files on skipped or otherwise ineligible paths; it
 does not count movie paths without a MediaFile record. This is not the number of
 eligible migration candidates. A failed or malformed count response stops the
-run and triggers a lock-release attempt.
+run before uploads.
 
 Single-upload byte counts measure data read for the request; multipart counts
 advance after each confirmed part. Reaching 100% is not confirmation of a valid
@@ -154,11 +156,10 @@ from later batches, but interrupted uploads can leave unpublished B2 objects.
 Rerunning creates new object UUIDs and may require manual orphan cleanup; do not
 delete objects without first checking whether MediaViewer published them.
 
-The script attempts to release its server lock on success, failure, and normal
-interruption. A hard kill or network failure may leave the lock held. Inspect
-`GET /api/migrations/run/` and confirm no migration is running before releasing
-it with `DELETE /api/migrations/run/`, using the returned `run_id` and the same
-authenticated account. The script prints its run ID after acquiring ownership.
+The script never calls `api/migrations/run/`. Its fresh run ID still binds
+prepared publication tokens to the invocation and authenticated account; it does
+not represent lock ownership. An existing legacy lock does not block file-level
+migration, and this client does not modify or release it.
 
 Each TV episode keeps its record ID and moves to a reserved B2 MediaPath only
 after all its uploads succeed. Unselected episodes retain their local path.
