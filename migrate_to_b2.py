@@ -454,22 +454,6 @@ def _migrate_video(item, roots, run_id, client, b2_client):
     return item["video"]
 
 
-def _release(client, run_id):
-    response = client.request(
-        "DELETE", "api/migrations/run/", json_body={"run_id": run_id}
-    )
-    if response.get("released") is not True:
-        raise MigrationError("MediaViewer migration lock release was not confirmed")
-
-
-def _best_effort_release(client, run_id):
-    try:
-        _release(client, run_id)
-        return True
-    except BaseException:
-        return False
-
-
 def _run(maximum, *, config=None, session=None, b2_client=None):
     if type(maximum) is not int or maximum <= 0:
         raise MigrationError("Maximum video count must be a positive integer")
@@ -482,39 +466,11 @@ def _run(maximum, *, config=None, session=None, b2_client=None):
 
         b2_client = B2Client(config.b2_key_id, config.b2_key, api_url=config.b2_api_url)
     run_id = str(uuid.uuid4())
-    try:
-        lock = client.request(
-            "POST",
-            "api/migrations/run/",
-            json_body={"run_id": run_id, "writers_paused": True},
-        )
-    except BaseException as error:
-        if "HTTP 409" in str(error):
-            raise
-        if not _best_effort_release(client, run_id):
-            print(
-                "Warning: lock acquisition is uncertain; inspect MediaViewer /run ownership",
-                file=sys.stderr,
-            )
-        raise
-    if lock.get("acquired") is not True:
-        raise MigrationError("MediaViewer migration lock was not acquired")
-    if lock.get("run_id") != run_id:
-        raise MigrationError("MediaViewer migration lock belongs to another run")
-    if type(lock.get("owner_id")) is not int or lock["owner_id"] <= 0:
-        if not _best_effort_release(client, run_id):
-            print(
-                "Warning: migration lock may remain; inspect MediaViewer /run ownership",
-                file=sys.stderr,
-            )
-        raise MigrationError("MediaViewer migration lock owner was not confirmed")
-    primary_error = None
-    cleanup_error = None
     started = time.monotonic()
     completed = 0
     selected = None
     try:
-        _log(f"Migration run acquired: {run_id}")
+        _log(f"Migration run started: {run_id}")
         remaining = client.request("GET", "api/migrations/remaining-files/")
         if (
             type(remaining.get("version")) is not int
@@ -552,31 +508,15 @@ def _run(maximum, *, config=None, session=None, b2_client=None):
                     and deleted in remaining["video_inventory"]
                 ):
                     remaining["video_inventory"].remove(deleted)
-    except BaseException as error:
-        primary_error = error
     finally:
-        try:
-            _release(client, run_id)
-        except BaseException as error:
-            print(
-                "Warning: migration lock may remain; inspect MediaViewer /run ownership",
-                file=sys.stderr,
-            )
-            cleanup_error = error
-        else:
-            _log("Migration run lock release confirmed")
-    progress_summary = (
-        f"{completed}/{selected} videos complete"
-        if selected is not None
-        else f"{completed}/? videos complete; selection incomplete"
-    )
-    _log(
-        f"Migration summary: {progress_summary}; elapsed {time.monotonic() - started:.1f}s"
-    )
-    if primary_error is not None:
-        raise primary_error
-    if cleanup_error is not None:
-        raise MigrationError("MediaViewer migration lock release was not confirmed")
+        progress_summary = (
+            f"{completed}/{selected} videos complete"
+            if selected is not None
+            else f"{completed}/? videos complete; selection incomplete"
+        )
+        _log(
+            f"Migration summary: {progress_summary}; elapsed {time.monotonic() - started:.1f}s"
+        )
     return 0
 
 
@@ -584,10 +524,7 @@ def run(maximum, *, config=None, session=None, b2_client=None):
     try:
         return _run(maximum, config=config, session=session, b2_client=b2_client)
     except KeyboardInterrupt:
-        print(
-            "Migration stopped: interrupted; lock cleanup was attempted",
-            file=sys.stderr,
-        )
+        print("Migration stopped: interrupted", file=sys.stderr)
     except (MigrationError, B2Error) as error:
         print(f"Migration stopped: {error}", file=sys.stderr)
     except Exception as error:
