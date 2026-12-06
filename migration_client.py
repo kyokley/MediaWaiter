@@ -237,6 +237,19 @@ def resolve_candidate(candidate, roots, base_path=None):
             raise MigrationError("Candidate video symlink is not supported")
         try:
             resolved_video = video.resolve(strict=True)
+        except FileNotFoundError:
+            fallback_name = filename.replace("'", "")
+            if fallback_name == filename:
+                raise MigrationError("Candidate video is missing") from None
+            video = resolved_dir / fallback_name
+            if video.is_symlink():
+                raise MigrationError(
+                    "Candidate video symlink is not supported"
+                ) from None
+            try:
+                resolved_video = video.resolve(strict=True)
+            except (OSError, RuntimeError):
+                raise MigrationError("Candidate video is missing") from None
         except (OSError, RuntimeError):
             raise MigrationError("Candidate video is missing") from None
         if (

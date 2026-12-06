@@ -992,6 +992,175 @@ def test_missing_candidates_skip_and_movie_blank_filename_rules(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    ("kind", "path", "stored", "actual"),
+    [
+        ("tv", "Show", "We're.Done.mkv", "Were.Done.mkv"),
+        ("movie", "Film", "Chappelle's.Show.mp4", "Chappelles.Show.mp4"),
+    ],
+)
+def test_explicit_filename_falls_back_without_apostrophes(
+    tmp_path, kind, path, stored, actual
+):
+    root = tmp_path / "root"
+    directory = root / path
+    directory.mkdir(parents=True)
+    video = directory / actual
+    video.write_bytes(b"video")
+    item = candidate(kind=kind, path=path, filename=stored)
+
+    assert cli.resolve_candidate(item, [root], root) == video
+
+
+def test_exact_explicit_filename_precedes_apostrophe_fallback(tmp_path):
+    root = tmp_path / "root"
+    directory = root / "Show"
+    directory.mkdir(parents=True)
+    exact = directory / "We're.Done.mkv"
+    exact.write_bytes(b"exact")
+    (directory / "Were.Done.mkv").write_bytes(b"fallback")
+
+    assert (
+        cli.resolve_candidate(
+            candidate(path="Show", filename="We're.Done.mkv"), [root], root
+        )
+        == exact
+    )
+
+
+@pytest.mark.parametrize(
+    ("stored", "actual"),
+    [("We're.Done.mkv", None), ("Episode.mkv", None)],
+)
+def test_explicit_filename_without_exact_or_fallback_remains_missing(
+    tmp_path, stored, actual
+):
+    root = tmp_path / "root"
+    directory = root / "Show"
+    directory.mkdir(parents=True)
+    if actual:
+        (directory / actual).write_bytes(b"video")
+
+    with pytest.raises(cli.MigrationError, match="missing"):
+        cli.resolve_candidate(candidate(path="Show", filename=stored), [root], root)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_apostrophe_fallback_symlink_is_rejected(tmp_path, broken):
+    root = tmp_path / "root"
+    directory = root / "Show"
+    directory.mkdir(parents=True)
+    target = directory / "target.mkv"
+    if not broken:
+        target.write_bytes(b"video")
+    (directory / "Were.Done.mkv").symlink_to(target)
+
+    with pytest.raises(cli.MigrationError, match="symlink"):
+        cli.resolve_candidate(
+            candidate(path="Show", filename="We're.Done.mkv"), [root], root
+        )
+
+
+def test_apostrophe_fallback_rejects_nonregular_file(tmp_path):
+    root = tmp_path / "root"
+    directory = root / "Show"
+    directory.mkdir(parents=True)
+    (directory / "Were.Done.mkv").mkdir()
+
+    with pytest.raises(cli.MigrationError):
+        cli.resolve_candidate(
+            candidate(path="Show", filename="We're.Done.mkv"), [root], root
+        )
+
+
+def test_exact_permission_error_does_not_try_apostrophe_fallback(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    directory = root / "Show"
+    directory.mkdir(parents=True)
+    (directory / "Were.Done.mkv").write_bytes(b"fallback")
+    original_resolve = Path.resolve
+
+    def fail_exact(path, strict=False):
+        if path.name == "We're.Done.mkv" and strict:
+            raise PermissionError("private")
+        return original_resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_exact)
+    with pytest.raises(cli.MigrationError, match="missing"):
+        cli.resolve_candidate(
+            candidate(path="Show", filename="We're.Done.mkv"), [root], root
+        )
+
+
+def test_duplicate_fallback_candidates_rejected_by_planning_and_preflight(
+    tmp_path, monkeypatch, capsys
+):
+    root = tmp_path / "root"
+    directory = root / "Show"
+    directory.mkdir(parents=True)
+    video = directory / "Were.Done.mkv"
+    video.write_bytes(b"video")
+    first = candidate(1, path="Show", filename="We're.Done.mkv")
+    second = candidate(2, path="Show", filename="Were.Done.mkv")
+    with pytest.raises(cli.MigrationError, match="Ambiguous duplicate candidates"):
+        cli._new_plan([first, second], 2, [root], root)
+
+    setup_config(tmp_path, monkeypatch)
+    base = Path(os.environ["MW_BASE_PATH"])
+    (base / "Show").mkdir()
+    (base / "Show" / "Were.Done.mkv").write_bytes(b"video")
+    api = ViewerSession([candidates_response(first, second)])
+    assert cli.preflight(config=cli.Config.from_env(require_b2=False), session=api) == 1
+    assert '"type": "duplicate_video"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("kind", "path", "stored", "actual"),
+    [
+        ("tv", "Show", "We're.Done.mkv", "Were.Done.mkv"),
+        ("movie", "Film", "Chappelle's.Show.mp4", "Chappelles.Show.mp4"),
+    ],
+)
+def test_apostrophe_fallback_migration_keeps_stored_manifest_and_actual_sources(
+    tmp_path, monkeypatch, kind, path, stored, actual
+):
+    base = setup_config(tmp_path, monkeypatch)
+    directory = base / path
+    directory.mkdir()
+    video = directory / actual
+    video.write_bytes(b"video bytes")
+    subtitle = directory / f"{Path(actual).stem}.en.vtt"
+    subtitle.write_bytes(b"WEBVTT")
+    unrelated = directory / "unrelated.mp4"
+    unrelated.write_bytes(b"keep")
+    item = candidate(kind=kind, path=path, filename=stored)
+    request_bodies = []
+
+    def capture(method, _url, kwargs):
+        if method == "POST":
+            request_bodies.append(kwargs["json"])
+
+    api = ViewerSession(
+        [
+            remaining_response(),
+            candidates_response(item),
+            prepared_response(),
+            published_response(mediafile=7 if kind == "movie" else 8),
+        ],
+        callback=capture,
+    )
+    b2 = FakeB2()
+
+    assert cli.run(1, config=cli.Config.from_env(), session=api, b2_client=b2) == 0
+
+    manifest = request_bodies[0]["file"]
+    assert manifest["filename"] == stored
+    assert [call[0] for call in b2.calls] == [b"video bytes", b"WEBVTT"]
+    assert not video.exists()
+    assert not subtitle.exists()
+    assert unrelated.read_bytes() == b"keep"
+
+
 def test_traversal_symlink_and_bad_filename_are_rejected(tmp_path):
     root, outside = tmp_path / "root", tmp_path / "outside"
     root.mkdir()

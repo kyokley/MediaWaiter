@@ -272,7 +272,7 @@ def _manifest(video_path, sidecar_paths, candidate):
         fingerprints[source] = {"size": size, "sha1": sha1}
     manifest = {
         "pk": candidate.get("mediafile_pk"),
-        "filename": Path(video_path).name,
+        "filename": candidate.get("filename") or Path(video_path).name,
         "b2_uuid": str(uuid.uuid4()),
         "size": video_size,
         "sha1": video_sha,
