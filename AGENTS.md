@@ -18,6 +18,7 @@ MediaWaiter is a Flask media file server with streaming capabilities. It serves 
 - `Dockerfile`: Container build targets.
 - `flake.nix`, `flake.lock`: Locked, standalone formatting and repository hygiene checks, using the enabled hooks from `devenv.nix` without building the development shell.
 - `.github/workflows/pr.yml`: Pull request validation jobs.
+- `.tangled/workflows/test.yml`, `.tangled/workflows/format-checks.yml`: Independent Tangled Spindle pull request workflows, alongside GitHub Actions.
 
 ## Development and validation
 
@@ -28,6 +29,7 @@ MediaWaiter is a Flask media file server with streaming capabilities. It serves 
 - `devenv test`: Run the local devenv checks; CI uses the standalone flake instead.
 - `make autoformat`: Run `ruff format` against the repository. This command mutates source files; review its diff before keeping changes.
 - Pull request CI runs `make pytest`, `make bandit`, and `nix flake check --no-update-lock-file --print-build-logs`.
+- Tangled runs the same commands in independent NixOS microVM workflows for pull requests targeting any branch. The test workflow enables Docker and installs Make, Docker, and Compose; the format workflow uses the image's Nix installation. Spindle must support the `microvm` engine and `nixos` image. Checkout is automatic and tests the pull request source commit, not GitHub's synthetic merge commit. Cold builds may require the operator to increase Spindle's default five-minute timeout.
 
 ## Configuration and security
 
