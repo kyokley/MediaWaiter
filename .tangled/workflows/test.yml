@@ -1,0 +1,16 @@
+when:
+  - event: pull_request
+    branch: "**"
+engine: microvm
+image: nixos
+dependencies:
+  - gnumake
+  - docker
+  - docker-compose
+virtualisation:
+  docker: true
+steps:
+  - name: Run pytest
+    command: make pytest
+  - name: Run bandit
+    command: make bandit
