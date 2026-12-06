@@ -76,15 +76,29 @@ storage-integrity, or playback check. Preflight uses the movie-selection rules
 below without changing files or records. Review any remaining ambiguities and
 set the intended filenames in MediaViewer.
 
+### Stored filename resolution
+
+For TV episodes and movies with an explicit filename, migration and preflight
+try the stored filename first. Only when that path is missing, they try the same
+filename with ASCII apostrophes (`'`) removed. This handles legacy records such
+as `We're Done.mp4` whose local file is named `Were Done.mp4`. No other filename
+normalization or directory search occurs. Both paths must pass the existing
+source safety checks; inaccessible or unsafe exact paths do not trigger fallback.
+Multiple records resolving to the same local video remain duplicate-source
+issues in preflight and stop normal migration before uploads.
+Fallback changes only local source resolution: the manifest and published
+filename retain the stored name required by MediaViewer. Uploads, subtitle
+selection, and cleanup use the resolved local paths.
+
 ### Movie file selection
 
-An explicit movie filename takes precedence. When it is blank, a directory with
-one supported video uses that file. A directory with exactly two supported video
-files may use the legacy encoded copy instead: exactly one filename must end in
-the case-sensitive suffix `.ALFRED-ENCODED.mp4`, and its complete name must equal
-the other filename plus that suffix. Both files must be regular, nonsymlink
-files. Unrelated names, additional videos, multiple encoded files, and
-double-encoded chains remain ambiguous.
+An explicit movie filename uses the resolution rules above. When it is blank,
+a directory with one supported video uses that file. A directory with exactly
+two supported video files may use the legacy encoded copy instead: exactly one
+filename must end in the case-sensitive suffix `.ALFRED-ENCODED.mp4`, and its
+complete name must equal the other filename plus that suffix. Both files must
+be regular, nonsymlink files. Unrelated names, additional videos, multiple
+encoded files, and double-encoded chains remain ambiguous.
 
 For an accepted pair, migration uploads the encoded video and its matching
 subtitles. After confirmed publication, cleanup removes only those uploaded
